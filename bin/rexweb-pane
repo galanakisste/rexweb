@@ -8,7 +8,14 @@ url="${1:-}"
 cfg="$HOME/.rexweb/config.json"
 port="${REXWEB_PORT:-$(jq -r '.port // 18802' "$cfg" 2>/dev/null || echo 18802)}"
 id="${REX_BLOCK:?rexweb-pane must run inside a Rex pane}"
-session="${REX_SESSION:?rexweb-pane must run inside a Rex pane}"
+rex_session() {
+  [ -n "${REX_SESSION:-}" ] && { printf '%s' "$REX_SESSION"; return; }
+  local r="${REX_BIN_DIR:+$REX_BIN_DIR/}rex"
+  command -v "$r" >/dev/null 2>&1 || r="$(jq -r '.rex_bin // empty' "$HOME/.rexweb/config.json" 2>/dev/null)"
+  [ -n "$r" ] && "$r" whoami --json 2>/dev/null | jq -r '.session_id // empty'
+}
+session="$(rex_session)"
+[ -n "$session" ] || { echo "rexweb-pane must run inside a Rex pane" >&2; exit 1; }
 focus="${REXWEB_FOCUS:-false}"
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 

@@ -483,6 +483,7 @@ case "$cmd" in
       if info="$(raw /info "$target_id")" && jq -e --arg id "$id" '.id == $id' >/dev/null 2>&1 <<<"$info"; then registered=1; break; fi
       sleep 0.1
     done
+    if [ -z "$session" ] && [ -n "${REX_BLOCK:-}" ] && command -v jq >/dev/null 2>&1; then session="$(rex whoami --json 2>/dev/null | jq -r '.session_id // empty')"; fi
     if [ "$registered" = 0 ]; then
       echo "$id"
       die "opened pane $id, but RexWeb didn't pick it up. Run \"rexweb doctor\"."
