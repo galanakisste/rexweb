@@ -42,6 +42,10 @@ rexweb type -b "$id" --submit e1 'hello'
 rexweb wait -b "$id" --text 'Saved'
 rexweb eval -b "$id" 'document.title'     # prints JSON
 rexweb screenshot -b "$id" /tmp/page.png
+rexweb annotate -b "$id" on               # toggle visual inline-comment overlay
+rexweb comments -b "$id"                  # read visual UI feedback as Markdown
+rexweb comments --all --json              # all pages' annotations as JSON
+rexweb comments --resolve <id>            # mark annotation resolved
 rexweb close -b "$id"
 ```
 

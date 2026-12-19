@@ -81,6 +81,7 @@ pane. Use `--no-wait` to skip the wait.
 | `Cmd-+` / `Cmd--` / `Cmd-0` | Zoom |
 | `Cmd-W` | Close the pane |
 | `Shift-Cmd-B` | Open another browser pane beside it |
+| `Shift-Cmd-A` | Toggle visual inline-comment mode (Agentation overlay) |
 | `Cmd`-click a link | Open it in a new pane |
 | `Ctrl-Opt-Arrow` | Move to the Rex pane in that direction |
 | `` Ctrl-Opt-` `` | Back to Rex |
@@ -130,6 +131,8 @@ $ rexweb eval -b "$id" 'document.querySelector("#meta").textContent'
 | `eval JS` | Run JavaScript, `await` included; prints JSON |
 | `wait` | Wait until `--selector` matches, `--text` appears, or the page loads |
 | `screenshot [PATH]` | Save a PNG |
+| `annotate [on\|off\|toggle]` | Toggle visual inline-comment mode on a browser pane |
+| `comments` | Read, resolve (`--resolve ID`), or clear (`--clear`) inline UI comments |
 | `back`, `forward`, `reload`, `info`, `ls`, `focus`, `close` | |
 
 Scripts and agents must keep the ID from `open` and pass it with `-b ID`.
@@ -193,6 +196,7 @@ the pane headers. Floating panes and full screen work too.
 | `fallback_browser` | Bundle ID of the browser for other links, such as `com.apple.Safari`. |
 | `rex_bin` | Path of the `rex` command. `install.sh` sets it. |
 | `port` | Port of the local RexWeb server. |
+| `agentation_endpoint` | `agentation-mcp` HTTP endpoint (default `http://127.0.0.1:4747`; `""` to disable live sync). |
 
 If a pane sits off its place, set `top`, `left`, `right`, `bottom`, `gap`,
 `header`, or `radius`. Values are in points. They replace the values that

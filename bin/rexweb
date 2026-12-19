@@ -36,6 +36,8 @@ Automation:
   eval        Evaluate JavaScript and print the result
   wait        Wait for an element, some text, or the page to load
   screenshot  Save a PNG of the page
+  annotate    Toggle visual inline-comment mode on a browser pane
+  comments    Show, resolve, or clear visual UI comments
 
 Sign-in and links:
   cookies     Import cookies, such as a sign-in from Chrome
@@ -267,6 +269,41 @@ Options:
   -b, --block BLOCK  act on BLOCK (defaults to the most recently used browser pane)
 EOF
     ;;
+    annotate) cat <<'EOF'
+Toggle visual inline-comment mode (Agentation-style overlay) on a browser pane.
+You can also press Shift-Cmd-A inside the pane or click the bubble icon.
+
+Usage:
+  rexweb annotate [on|off|toggle] [flags]
+
+Options:
+  -b, --block BLOCK  act on BLOCK (defaults to the most recently used browser pane)
+      --json         output pane info as JSON
+EOF
+    ;;
+    comments) cat <<'EOF'
+List, resolve, or clear visual UI comments left on pages in rexweb.
+Comments are saved locally in ~/.rexweb/annotations.json and automatically
+synced with agentation-mcp when reachable.
+
+Examples:
+  rexweb comments
+  rexweb comments --all --json
+  rexweb comments --resolve ann_abc123
+  rexweb comments --clear
+
+Usage:
+  rexweb comments [flags]
+
+Options:
+  -b, --block BLOCK  show/clear comments for BLOCK's URL
+      --url URL      show/clear comments for URL
+      --all          show/clear comments across all pages
+      --resolve ID   mark annotation ID as resolved
+      --clear        delete matching comments
+      --json         output as JSON
+EOF
+    ;;
     cookies) cat <<'EOF'
 Import cookies into rexweb's browser profile, which every browser pane shares.
 
@@ -433,6 +470,11 @@ case "$cmd" in
       ce="$(jq -r '.config_error // empty' <<<"$h")"; [ -n "$ce" ] && check 0 config "$ce"
       if [ -n "$(token)" ] && raw /list >/dev/null 2>&1 && jq -e '.panels' >/dev/null 2>&1 <<<"$(raw /list)"; then check 1 token "the CLI can talk to RexWeb"
       else check 0 token "RexWeb refused the CLI's token. Restart it: pkill -x RexWeb"; fi
+      aep="$(jq -r '.agentation_endpoint // empty' <<<"$h")"
+      ac="$(jq -r '.agentation_connected // false' <<<"$h")"
+      if [ -z "$aep" ]; then check 1 agentation "disabled in config"
+      elif [ "$ac" = true ]; then check 1 agentation "connected to $aep"
+      else check 1 agentation "standby ($aep not running; comments saved locally until agentation-mcp starts)"; fi
     else check 0 running "RexWeb isn't answering on 127.0.0.1:$port. Run: pkill -x RexWeb, then rexweb doctor"; fi
     if [ "$json" = 1 ]; then printf '%s\n' "${checks[@]}" | jq -s --argjson f "$failed" '{ok: ($f == 0), checks: .}'; fi
     exit "$failed"
@@ -441,6 +483,7 @@ case "$cmd" in
   open|new)
     cmd=open
     url="" split="right" ratio="" anchor="${REX_BLOCK:-}" session="${REX_SESSION:-}" tab=0 focus=true wait=1
+    if [ -z "$session" ] && [ -n "${REX_BLOCK:-}" ] && command -v jq >/dev/null 2>&1; then session="$(rex whoami --json 2>/dev/null | jq -r '.session_id // empty')"; fi
     while [ $# -gt 0 ]; do
       case "$1" in
         --split) need $# "$1"; split="$2"; shift 2 ;;
@@ -483,7 +526,6 @@ case "$cmd" in
       if info="$(raw /info "$target_id")" && jq -e --arg id "$id" '.id == $id' >/dev/null 2>&1 <<<"$info"; then registered=1; break; fi
       sleep 0.1
     done
-    if [ -z "$session" ] && [ -n "${REX_BLOCK:-}" ] && command -v jq >/dev/null 2>&1; then session="$(rex whoami --json 2>/dev/null | jq -r '.session_id // empty')"; fi
     if [ "$registered" = 0 ]; then
       echo "$id"
       die "opened pane $id, but RexWeb didn't pick it up. Run \"rexweb doctor\"."
@@ -594,6 +636,51 @@ case "$cmd" in
       body="$(jq -nc --arg id "$block" --arg p "$dir/$(basename "${rest[0]}")" '{id:$id, path:$p}')"
     fi
     api /shot "$body" | jq -r .path
+    ;;
+
+  annotate)
+    parse "$@"
+    mode="${rest[0]:-toggle}"
+    case "$mode" in
+      on|true) body="$(jq -nc --arg id "$block" '{id:$id, on:true}')" ;;
+      off|false) body="$(jq -nc --arg id "$block" '{id:$id, on:false}')" ;;
+      toggle) body="$(jq -nc --arg id "$block" '{id:$id}')" ;;
+      *) die "invalid annotate mode \"$mode\": use on, off, or toggle" ;;
+    esac
+    api /annotate "$body" | print_info
+    ;;
+
+  comments)
+    all=false clear=false url="" resolve_id=""
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        -b|--block) need $# "$1"; block="$2"; shift 2 ;;
+        --block=*) block="${1#*=}"; shift ;;
+        --url) need $# "$1"; url="$2"; shift 2 ;;
+        --url=*) url="${1#*=}"; shift ;;
+        --all) all=true; shift ;;
+        --clear) clear=true; shift ;;
+        --resolve) need $# "$1"; resolve_id="$2"; shift 2 ;;
+        --resolve=*) resolve_id="${1#*=}"; shift ;;
+        --json) json=1; shift ;;
+        -h|--help) help_cmd comments; exit 0 ;;
+        *) die "unknown argument: $1" ;;
+      esac
+    done
+    ensure_app
+    if [ -n "$resolve_id" ]; then
+      body="$(jq -nc --arg aid "$resolve_id" --arg u "$url" '{annotation_id:$aid, url:$u}')"
+      out="$(api /comments/resolve "$body")"
+      if [ "$json" = 1 ]; then jq . <<<"$out"; else jq -r '"Resolved \(.resolved)"' <<<"$out"; fi
+    elif [ "$clear" = true ]; then
+      body="$(jq -nc --arg id "$block" --arg u "$url" --argjson a "$all" '{id:$id, url:$u, all:$a}')"
+      out="$(api /comments/clear "$body")"
+      if [ "$json" = 1 ]; then jq . <<<"$out"; else jq -r '"Cleared comments for \(.cleared)"' <<<"$out"; fi
+    else
+      body="$(jq -nc --arg id "$block" --arg u "$url" --argjson a "$all" '{id:$id, url:$u, all:$a}')"
+      out="$(api /comments "$body")"
+      if [ "$json" = 1 ]; then jq . <<<"$out"; else jq -r '.markdown' <<<"$out"; fi
+    fi
     ;;
 
   cookies)

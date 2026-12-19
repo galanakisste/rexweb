@@ -14,6 +14,7 @@ struct Config {
   var fallbackBrowser = ""
   var linkTarget = "split"
   var rexBin = ""
+  var agentationEndpoint = "http://127.0.0.1:4747"
   var configError: String?
 
   static let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".rexweb")
@@ -52,6 +53,9 @@ struct Config {
       if u.contains("%s") { c.searchURL = u } else { c.configError = "search_url needs %s where the query goes" }
     }
     if let f = o["fallback_browser"] as? String { c.fallbackBrowser = f }
+    if let a = o["agentation_endpoint"] as? String {
+      c.agentationEndpoint = a.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+    }
     if let t = o["links"] as? String {
       if ["tab", "split"].contains(t) { c.linkTarget = t } else { c.configError = "links must be \"split\" or \"tab\"" }
     }
@@ -207,6 +211,393 @@ final class OverlayWindow: NSWindow {
   override var canBecomeMain: Bool { true }
 }
 
+final class WeakScriptHandler: NSObject, WKScriptMessageHandler {
+  weak var panel: Panel?
+  init(panel: Panel) { self.panel = panel }
+  func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+    panel?.handleAnnotateMessage(message.body)
+  }
+}
+
+final class AnnotationStore {
+  static let shared = AnnotationStore()
+  private let file = Config.dir.appendingPathComponent("annotations.json")
+  private var items: [String: [[String: Any]]] = [:] // normalized URL -> annotation dicts
+  private var sessionIDs: [String: String] = [:]     // normalized URL -> remote session id
+  private let session: URLSession
+  private var started = false
+  private var syncTick = 0
+  private(set) var mcpConnected = false
+
+  private init() {
+    let cfg = URLSessionConfiguration.ephemeral
+    cfg.timeoutIntervalForRequest = 2.5
+    cfg.timeoutIntervalForResource = 4.0
+    self.session = URLSession(configuration: cfg)
+    load()
+  }
+
+  static func normalizeURL(_ raw: String?) -> String {
+    guard let raw, !raw.isEmpty else { return "" }
+    if var c = URLComponents(string: raw) {
+      c.fragment = nil
+      return c.string ?? raw
+    }
+    return raw
+  }
+
+  private func load() {
+    guard let data = try? Data(contentsOf: file),
+          let o = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
+    if let stored = o["items"] as? [String: [[String: Any]]] { items = stored }
+    if let sids = o["sessions"] as? [String: String] { sessionIDs = sids }
+  }
+
+  private func save() {
+    try? FileManager.default.createDirectory(at: Config.dir, withIntermediateDirectories: true)
+    let obj: [String: Any] = ["items": items, "sessions": sessionIDs]
+    guard let data = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys]) else { return }
+    try? data.write(to: file, options: .atomic)
+  }
+
+  func start() {
+    guard !started else { return }
+    started = true
+    checkHealth()
+    Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+      guard let self else { return }
+      self.syncTick += 1
+      let hasPanels = !App.shared.panels.isEmpty
+      let activeOrHasItems = App.shared.panels.values.contains { $0.annotating } || !self.items.isEmpty
+      if self.syncTick % 3 == 0 || !self.mcpConnected {
+        self.checkHealth()
+      }
+      if self.mcpConnected && hasPanels && activeOrHasItems {
+        self.syncActiveSessions()
+      }
+    }
+  }
+
+  func list(url: String?) -> [[String: Any]] {
+    guard let url, !url.isEmpty else { return [] }
+    let key = AnnotationStore.normalizeURL(url)
+    return items[key] ?? []
+  }
+
+  func all() -> [[String: Any]] {
+    var out: [[String: Any]] = []
+    for k in items.keys.sorted() {
+      out.append(contentsOf: items[k] ?? [])
+    }
+    return out
+  }
+
+  func formatMarkdown(url: String?) -> String {
+    let groups: [(String, [[String: Any]])]
+    if let url, !url.isEmpty {
+      let key = AnnotationStore.normalizeURL(url)
+      groups = [(key, items[key] ?? [])]
+    } else {
+      groups = items.keys.sorted().compactMap { k in
+        let list = items[k] ?? []
+        return list.isEmpty ? nil : (k, list)
+      }
+    }
+    let nonEmpty = groups.filter { !$0.1.isEmpty }
+    if nonEmpty.isEmpty { return "No annotations." }
+    var lines: [String] = []
+    for (pageURL, list) in nonEmpty {
+      lines.append("## Page Feedback: \(pageURL)")
+      lines.append("")
+      for (idx, a) in list.enumerated() {
+        let el = (a["element"] as? String) ?? "element"
+        let status = (a["status"] as? String) ?? "pending"
+        let id = (a["id"] as? String) ?? ""
+        lines.append("### \(idx + 1). \(el) (\(status))")
+        if !id.isEmpty { lines.append("- **ID:** `\(id)`") }
+        if let sel = a["elementPath"] as? String, !sel.isEmpty { lines.append("- **Selector:** `\(sel)`") }
+        if let rc = a["reactComponents"] as? String, !rc.isEmpty { lines.append("- **React:** `\(rc)`") }
+        if let st = a["selectedText"] as? String, !st.isEmpty { lines.append("- **Selected text:** \"\(st)\"") }
+        lines.append("- **Comment:** \((a["comment"] as? String) ?? "")")
+        if let thread = a["thread"] as? [[String: Any]], !thread.isEmpty {
+          lines.append("- **Thread:**")
+          for m in thread {
+            lines.append("  - **\((m["role"] as? String) ?? "human"):** \((m["content"] as? String) ?? "")")
+          }
+        }
+        lines.append("")
+      }
+    }
+    return lines.joined(separator: "\n").trimmingCharacters(in: .newlines)
+  }
+
+  private func notifyPanels(for urlKey: String? = nil) {
+    DispatchQueue.main.async {
+      for p in App.shared.panels.values {
+        if urlKey == nil || AnnotationStore.normalizeURL(p.web.url?.absoluteString) == urlKey {
+          p.pushAnnotateState()
+        }
+      }
+    }
+  }
+
+  func add(url: String, data: [String: Any]) -> [String: Any] {
+    let key = AnnotationStore.normalizeURL(url)
+    let localID = "rw_\(UUID().uuidString.prefix(10).lowercased())"
+    var item = data
+    item["id"] = localID
+    item["url"] = url
+    item["status"] = (item["status"] as? String) ?? "pending"
+    if item["timestamp"] == nil { item["timestamp"] = Int(Date().timeIntervalSince1970 * 1000) }
+    var arr = items[key] ?? []
+    arr.append(item)
+    items[key] = arr
+    save()
+    notifyPanels(for: key)
+    pushAdd(key: key, localID: localID, data: item)
+    return item
+  }
+
+  func update(id: String, url: String?, patch: [String: Any]) {
+    var updatedKey: String?
+    var remoteID: String?
+    let keys = url.map { [AnnotationStore.normalizeURL($0)] } ?? Array(items.keys)
+    for k in keys {
+      guard var arr = items[k], let idx = arr.firstIndex(where: { ($0["id"] as? String) == id || ($0["remoteId"] as? String) == id }) else { continue }
+      for (pk, pv) in patch {
+        if pv is NSNull { arr[idx].removeValue(forKey: pk) } else { arr[idx][pk] = pv }
+      }
+      arr[idx]["updatedAt"] = ISO8601DateFormatter().string(from: Date())
+      remoteID = (arr[idx]["remoteId"] as? String) ?? (id.hasPrefix("rw_") ? nil : id)
+      items[k] = arr
+      updatedKey = k
+      break
+    }
+    if let updatedKey {
+      save()
+      notifyPanels(for: updatedKey)
+      if let remoteID { pushPatch(remoteID: remoteID, patch: patch) }
+    }
+  }
+
+  func delete(id: String, url: String?) {
+    var deletedKey: String?
+    var remoteID: String?
+    let keys = url.map { [AnnotationStore.normalizeURL($0)] } ?? Array(items.keys)
+    for k in keys {
+      guard var arr = items[k], let idx = arr.firstIndex(where: { ($0["id"] as? String) == id || ($0["remoteId"] as? String) == id }) else { continue }
+      let removed = arr.remove(at: idx)
+      remoteID = (removed["remoteId"] as? String) ?? (id.hasPrefix("rw_") ? nil : id)
+      items[k] = arr.isEmpty ? nil : arr
+      deletedKey = k
+      break
+    }
+    if let deletedKey {
+      save()
+      notifyPanels(for: deletedKey)
+      if let remoteID { pushDelete(remoteID: remoteID) }
+    }
+  }
+
+  func reply(id: String, url: String?, content: String, role: String = "human") {
+    var updatedKey: String?
+    var remoteID: String?
+    let keys = url.map { [AnnotationStore.normalizeURL($0)] } ?? Array(items.keys)
+    for k in keys {
+      guard var arr = items[k], let idx = arr.firstIndex(where: { ($0["id"] as? String) == id || ($0["remoteId"] as? String) == id }) else { continue }
+      var thread = (arr[idx]["thread"] as? [[String: Any]]) ?? []
+      thread.append([
+        "id": "msg_\(UUID().uuidString.prefix(8).lowercased())",
+        "role": role,
+        "content": content,
+        "timestamp": Int(Date().timeIntervalSince1970 * 1000),
+      ])
+      arr[idx]["thread"] = thread
+      remoteID = (arr[idx]["remoteId"] as? String) ?? (id.hasPrefix("rw_") ? nil : id)
+      items[k] = arr
+      updatedKey = k
+      break
+    }
+    if let updatedKey {
+      save()
+      notifyPanels(for: updatedKey)
+      if let remoteID { pushThread(remoteID: remoteID, role: role, content: content) }
+    }
+  }
+
+  func clear(url: String?, all: Bool) {
+    if all {
+      let allItems = items.values.flatMap { $0 }
+      items.removeAll()
+      sessionIDs.removeAll()
+      save()
+      notifyPanels(for: nil)
+      for item in allItems {
+        if let rid = item["remoteId"] as? String { pushDelete(remoteID: rid) }
+      }
+      return
+    }
+    let key = AnnotationStore.normalizeURL(url)
+    guard !key.isEmpty else { return }
+    let removed = items.removeValue(forKey: key) ?? []
+    save()
+    notifyPanels(for: key)
+    for item in removed {
+      if let rid = item["remoteId"] as? String { pushDelete(remoteID: rid) }
+    }
+  }
+
+  // ------------------------------------------------------------------ HTTP sync
+
+  private func endpoint() -> String? {
+    let ep = config.agentationEndpoint
+    return ep.isEmpty ? nil : ep
+  }
+
+  private func request(_ method: String, _ path: String, body: [String: Any]? = nil, done: @escaping (Int, Any?) -> Void) {
+    guard let ep = endpoint(), let url = URL(string: ep + path) else { done(0, nil); return }
+    var req = URLRequest(url: url)
+    req.httpMethod = method
+    if let body {
+      req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+      req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+    }
+    session.dataTask(with: req) { data, resp, err in
+      guard err == nil, let http = resp as? HTTPURLResponse else {
+        DispatchQueue.main.async { done(0, nil) }
+        return
+      }
+      let json = data.flatMap { try? JSONSerialization.jsonObject(with: $0) }
+      DispatchQueue.main.async { done(http.statusCode, json) }
+    }.resume()
+  }
+
+  func checkHealth() {
+    guard endpoint() != nil else {
+      if mcpConnected { mcpConnected = false; notifyPanels() }
+      return
+    }
+    request("GET", "/health") { [weak self] code, _ in
+      guard let self else { return }
+      let ok = (200..<300).contains(code)
+      if ok != self.mcpConnected {
+        self.mcpConnected = ok
+        self.notifyPanels()
+      }
+    }
+  }
+
+  private func ensureSession(for key: String, done: @escaping (String?) -> Void) {
+    if let sid = sessionIDs[key], !sid.isEmpty {
+      request("GET", "/sessions/\(sid)") { [weak self] code, _ in
+        if (200..<300).contains(code) { done(sid); return }
+        self?.sessionIDs.removeValue(forKey: key)
+        self?.findOrCreateSession(for: key, done: done)
+      }
+      return
+    }
+    findOrCreateSession(for: key, done: done)
+  }
+
+  private func findOrCreateSession(for key: String, done: @escaping (String?) -> Void) {
+    request("GET", "/sessions") { [weak self] code, json in
+      guard let self else { done(nil); return }
+      if (200..<300).contains(code), let list = json as? [[String: Any]],
+         let match = list.first(where: { AnnotationStore.normalizeURL($0["url"] as? String) == key && ($0["status"] as? String) != "closed" }),
+         let sid = match["id"] as? String {
+        self.sessionIDs[key] = sid
+        self.save()
+        done(sid)
+        return
+      }
+      self.request("POST", "/sessions", body: ["url": key]) { code, json in
+        guard (200..<300).contains(code), let obj = json as? [String: Any], let sid = obj["id"] as? String else {
+          done(nil); return
+        }
+        self.sessionIDs[key] = sid
+        self.save()
+        done(sid)
+      }
+    }
+  }
+
+  private func pushAdd(key: String, localID: String, data: [String: Any]) {
+    guard endpoint() != nil else { return }
+    ensureSession(for: key) { [weak self] sid in
+      guard let self, let sid else { return }
+      var body = data
+      body.removeValue(forKey: "id")
+      body.removeValue(forKey: "remoteId")
+      body.removeValue(forKey: "status")
+      body["url"] = key
+      self.request("POST", "/sessions/\(sid)/annotations", body: body) { code, json in
+        guard (200..<300).contains(code), let remote = json as? [String: Any], let rid = remote["id"] as? String else { return }
+        self.mcpConnected = true
+        if var arr = self.items[key], let idx = arr.firstIndex(where: { ($0["id"] as? String) == localID }) {
+          arr[idx]["id"] = rid
+          arr[idx]["remoteId"] = rid
+          arr[idx]["sessionId"] = sid
+          if let st = remote["status"] as? String { arr[idx]["status"] = st }
+          self.items[key] = arr
+          self.save()
+          self.notifyPanels(for: key)
+        }
+      }
+    }
+  }
+
+  private func pushPatch(remoteID: String, patch: [String: Any]) {
+    guard endpoint() != nil else { return }
+    var body: [String: Any] = [:]
+    for (k, v) in patch { if !(v is NSNull) { body[k] = v } }
+    request("PATCH", "/annotations/\(remoteID)", body: body) { _, _ in }
+  }
+
+  private func pushDelete(remoteID: String) {
+    guard endpoint() != nil else { return }
+    request("DELETE", "/annotations/\(remoteID)") { _, _ in }
+  }
+
+  private func pushThread(remoteID: String, role: String, content: String) {
+    guard endpoint() != nil else { return }
+    request("POST", "/annotations/\(remoteID)/thread", body: ["role": role, "content": content]) { _, _ in }
+  }
+
+  private func syncActiveSessions() {
+    let urls = Set(App.shared.panels.values.compactMap { p -> String? in
+      let k = AnnotationStore.normalizeURL(p.web.url?.absoluteString)
+      return k.isEmpty ? nil : k
+    })
+    for key in urls {
+      guard let sid = sessionIDs[key] else { continue }
+      request("GET", "/sessions/\(sid)") { [weak self] code, json in
+        guard let self else { return }
+        if code == 404 {
+          self.sessionIDs.removeValue(forKey: key)
+          return
+        }
+        guard (200..<300).contains(code),
+              let obj = json as? [String: Any],
+              let remoteList = obj["annotations"] as? [[String: Any]] else { return }
+        let localOnly = (self.items[key] ?? []).filter { ($0["id"] as? String)?.hasPrefix("rw_") == true && $0["remoteId"] == nil }
+        var merged = remoteList.map { r -> [String: Any] in
+          var item = r
+          if let rid = r["id"] as? String { item["remoteId"] = rid }
+          return item
+        }
+        merged.append(contentsOf: localOnly)
+        let oldData = try? JSONSerialization.data(withJSONObject: self.items[key] ?? [], options: [.sortedKeys])
+        let newData = try? JSONSerialization.data(withJSONObject: merged, options: [.sortedKeys])
+        if oldData != newData {
+          self.items[key] = merged.isEmpty ? nil : merged
+          self.save()
+          self.notifyPanels(for: key)
+        }
+      }
+    }
+  }
+}
+
 final class Panel: NSObject, WKNavigationDelegate, WKUIDelegate, NSTextFieldDelegate {
   let id: String
   let session: String
@@ -217,6 +608,9 @@ final class Panel: NSObject, WKNavigationDelegate, WKUIDelegate, NSTextFieldDele
   let backButton = NSButton()
   let forwardButton = NSButton()
   let reloadButton = NSButton()
+  let annotateButton = NSButton()
+  var annotating = false
+  var currentURLKey = ""
   var loadWaiters: [(String?) -> Void] = []
   var lastError: String?
   var requested: URL?
@@ -241,10 +635,16 @@ final class Panel: NSObject, WKNavigationDelegate, WKUIDelegate, NSTextFieldDele
     conf.applicationNameForUserAgent = "Version/26.4 Safari/605.1.15"
     conf.preferences.isElementFullscreenEnabled = true
     conf.allowsAirPlayForMediaPlayback = true
+    if let scriptURL = Bundle.main.url(forResource: "annotate", withExtension: "js"),
+       let src = try? String(contentsOf: scriptURL, encoding: .utf8) {
+      let userScript = WKUserScript(source: src, injectionTime: .atDocumentEnd, forMainFrameOnly: true)
+      conf.userContentController.addUserScript(userScript)
+    }
     web = WKWebView(frame: .zero, configuration: conf)
     window = OverlayWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 300),
                            styleMask: [.borderless], backing: .buffered, defer: false)
     super.init()
+    conf.userContentController.add(WeakScriptHandler(panel: self), name: "rexwebAnnotate")
 
     window.isReleasedWhenClosed = false
     window.hasShadow = false
@@ -268,7 +668,8 @@ final class Panel: NSObject, WKNavigationDelegate, WKUIDelegate, NSTextFieldDele
 
     for (b, sym, tip, sel) in [(backButton, "chevron.left", "Back", #selector(goBack)),
                                (forwardButton, "chevron.right", "Forward", #selector(goForward)),
-                               (reloadButton, "arrow.clockwise", "Reload", #selector(reload))] {
+                               (reloadButton, "arrow.clockwise", "Reload", #selector(reload)),
+                               (annotateButton, "bubble.left.and.text.bubble.right", "Annotate (Shift-Cmd-A)", #selector(toggleAnnotate))] {
       b.image = NSImage(systemSymbolName: sym, accessibilityDescription: tip)
       b.bezelStyle = .accessoryBarAction
       b.isBordered = false
@@ -314,7 +715,8 @@ final class Panel: NSObject, WKNavigationDelegate, WKUIDelegate, NSTextFieldDele
     backButton.frame = NSRect(x: 6, y: 4, width: 24, height: 22)
     forwardButton.frame = NSRect(x: 30, y: 4, width: 24, height: 22)
     reloadButton.frame = NSRect(x: 54, y: 4, width: 24, height: 22)
-    urlField.frame = NSRect(x: 84, y: 4, width: max(40, b.width - 92), height: 22)
+    urlField.frame = NSRect(x: 84, y: 4, width: max(40, b.width - 120), height: 22)
+    annotateButton.frame = NSRect(x: max(124, b.width - 30), y: 4, width: 24, height: 22)
     web.frame = NSRect(x: 0, y: 0, width: b.width, height: max(0, b.height - h))
   }
 
@@ -325,8 +727,14 @@ final class Panel: NSObject, WKNavigationDelegate, WKUIDelegate, NSTextFieldDele
   func updateChrome() {
     backButton.isEnabled = web.canGoBack
     forwardButton.isEnabled = web.canGoForward
+    annotateButton.contentTintColor = annotating ? .controlAccentColor : nil
     if window.firstResponder != urlField.currentEditor() {
       urlField.stringValue = web.url?.absoluteString ?? ""
+    }
+    let key = AnnotationStore.normalizeURL(web.url?.absoluteString)
+    if key != currentURLKey {
+      currentURLKey = key
+      pushAnnotateState()
     }
     guard let title = (web.title?.isEmpty == false ? web.title : web.url?.host), !title.isEmpty else { return }
     let label = String(title.prefix(80))
@@ -338,7 +746,71 @@ final class Panel: NSObject, WKNavigationDelegate, WKUIDelegate, NSTextFieldDele
 
   func info() -> [String: Any] {
     ["id": id, "session": session, "url": web.url?.absoluteString ?? "", "title": web.title ?? "",
-     "loading": web.isLoading, "visible": visible, "error": orNull(lastError)]
+     "loading": web.isLoading, "visible": visible, "error": orNull(lastError),
+     "annotating": annotating, "annotations": AnnotationStore.shared.list(url: web.url?.absoluteString).count]
+  }
+
+  @objc func toggleAnnotate() {
+    setAnnotating(!annotating)
+  }
+
+  func setAnnotating(_ on: Bool) {
+    annotating = on
+    annotateButton.contentTintColor = annotating ? .controlAccentColor : nil
+    if on {
+      AnnotationStore.shared.checkHealth()
+      window.makeFirstResponder(web)
+    }
+    pushAnnotateState()
+  }
+
+  func pushAnnotateState() {
+    let url = web.url?.absoluteString ?? ""
+    let payload: [String: Any] = [
+      "active": annotating,
+      "mcpConnected": AnnotationStore.shared.mcpConnected,
+      "annotations": AnnotationStore.shared.list(url: url),
+    ]
+    guard let data = try? JSONSerialization.data(withJSONObject: payload),
+          let json = String(data: data, encoding: .utf8) else { return }
+    web.evaluateJavaScript("window.__rexwebAnnotate && window.__rexwebAnnotate.setState(\(json))") { _, _ in }
+  }
+
+  func handleAnnotateMessage(_ body: Any) {
+    guard let d = body as? [String: Any], let action = d["action"] as? String else { return }
+    let url = (d["url"] as? String) ?? web.url?.absoluteString ?? ""
+    switch action {
+    case "ready":
+      currentURLKey = AnnotationStore.normalizeURL(url)
+      pushAnnotateState()
+    case "setActive":
+      if let active = d["active"] as? Bool { setAnnotating(active) }
+    case "add":
+      if let data = d["annotation"] as? [String: Any], !url.isEmpty {
+        _ = AnnotationStore.shared.add(url: url, data: data)
+      }
+    case "update":
+      if let aid = d["id"] as? String, let patch = d["patch"] as? [String: Any] {
+        AnnotationStore.shared.update(id: aid, url: url, patch: patch)
+      }
+    case "delete":
+      if let aid = d["id"] as? String {
+        AnnotationStore.shared.delete(id: aid, url: url)
+      }
+    case "reply":
+      if let aid = d["id"] as? String, let content = d["content"] as? String {
+        AnnotationStore.shared.reply(id: aid, url: url, content: content, role: "human")
+      }
+    case "clear":
+      AnnotationStore.shared.clear(url: url, all: false)
+    case "copy":
+      if let text = d["text"] as? String {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+      }
+    default:
+      break
+    }
   }
 
   static func normalize(_ raw: String) -> URL? {
@@ -395,7 +867,7 @@ final class Panel: NSObject, WKNavigationDelegate, WKUIDelegate, NSTextFieldDele
   }
 
   func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) { lastError = nil }
-  func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) { lastError = nil; finishWaiters(nil); updateChrome() }
+  func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) { lastError = nil; finishWaiters(nil); updateChrome(); pushAnnotateState() }
   func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) { failed(error) }
   func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) { failed(error) }
 
@@ -455,6 +927,7 @@ final class Panel: NSObject, WKNavigationDelegate, WKUIDelegate, NSTextFieldDele
     popups = []
     finishWaiters("closed")
     for k in ["title", "URL", "canGoBack", "canGoForward"] { web.removeObserver(self, forKeyPath: k) }
+    web.configuration.userContentController.removeScriptMessageHandler(forName: "rexwebAnnotate")
     window.orderOut(nil)
     window.close()
   }
@@ -1114,6 +1587,7 @@ final class App: NSObject, NSApplicationDelegate {
     buildMenu()
     server.start()
     tracker.start()
+    AnnotationStore.shared.start()
     NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] e in self?.key(e) == true ? nil : e }
     log("listening on 127.0.0.1:\(config.port)")
   }
@@ -1157,6 +1631,7 @@ final class App: NSObject, NSApplicationDelegate {
     }
     if m == [.command, .shift], c == "r" { p.web.reloadFromOrigin(); return true }
     if m == [.command, .shift], c == "b" { openPane(beside: p.id, session: p.session, url: ""); return true }
+    if m == [.command, .shift], c == "a" { p.toggleAnnotate(); return true }
     if m == [.control, .option] || m == [.control, .option, .function] || m == [.control, .option, .numericPad, .function] {
       let dir: String? = [123: "left", 124: "right", 125: "down", 126: "up"][Int(e.keyCode)]
       if let dir { returnToRex(p, focus: dir); return true }
@@ -1228,7 +1703,46 @@ final class App: NSObject, NSApplicationDelegate {
         "rex_windows": wins.count,
         "window_names": wins.isEmpty ? NSNull() as Any : wins.contains { !$0.name.isEmpty } as Any,
         "config_error": orNull(config.configError),
+        "agentation_endpoint": config.agentationEndpoint,
+        "agentation_connected": AnnotationStore.shared.mcpConnected,
       ])
+    case "/comments":
+      let wantAll = input["all"] as? Bool == true
+      let explicitURL = input["url"] as? String
+      let resolvedURL: String?
+      if wantAll {
+        resolvedURL = nil
+      } else if let explicitURL, !explicitURL.isEmpty {
+        resolvedURL = explicitURL
+      } else if let p = resolve(input["id"]) {
+        resolvedURL = p.web.url?.absoluteString
+      } else {
+        resolvedURL = nil
+      }
+      let list = resolvedURL.map { AnnotationStore.shared.list(url: $0) } ?? AnnotationStore.shared.all()
+      return ok([
+        "annotations": list,
+        "url": orNull(resolvedURL),
+        "markdown": AnnotationStore.shared.formatMarkdown(url: resolvedURL),
+        "mcp_connected": AnnotationStore.shared.mcpConnected,
+        "endpoint": config.agentationEndpoint,
+      ])
+    case "/comments/clear":
+      let wantAll = input["all"] as? Bool == true
+      let explicitURL = input["url"] as? String
+      if wantAll {
+        AnnotationStore.shared.clear(url: nil, all: true)
+        return ok(["cleared": "all"])
+      }
+      let targetURL = (explicitURL?.isEmpty == false ? explicitURL : resolve(input["id"])?.web.url?.absoluteString) ?? ""
+      guard !targetURL.isEmpty else { return fail("no URL or browser pane to clear comments for") }
+      AnnotationStore.shared.clear(url: targetURL, all: false)
+      return ok(["cleared": targetURL])
+    case "/comments/resolve":
+      guard let aid = input["annotation_id"] as? String, !aid.isEmpty else { return fail("annotation_id required") }
+      let explicitURL = (input["url"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+      AnnotationStore.shared.update(id: aid, url: explicitURL, patch: ["status": "resolved", "resolvedBy": "agent"])
+      return ok(["resolved": aid])
     case "/list":
       return ok(["panels": panels.values.sorted { $0.lastActive > $1.lastActive }.map { $0.info() }])
     case "/register":
@@ -1338,6 +1852,9 @@ final class App: NSObject, NSApplicationDelegate {
     case "/forward": p.web.goForward(); p.waitForLoad { _ in ok(p.info()) }
     case "/reload": p.web.reload(); p.waitForLoad { _ in ok(p.info()) }
     case "/focus": focus(p); ok(p.info())
+    case "/annotate":
+      if let on = input["on"] as? Bool { p.setAnnotating(on) } else { p.toggleAnnotate() }
+      ok(p.info())
     case "/eval":
       let code = input["js"] as? String ?? ""
       js(p, JS.evaluate(code, asExpression: true), [:]) { v, e in
